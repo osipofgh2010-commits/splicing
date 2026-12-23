@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Склейка — видеоредактор</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark}
+body{margin:0;background:#121417;color:#f1f3f4;font:16px system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:720px;margin:auto;padding:16px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+h1,h2{margin:0;font-size:24px}h2{font-size:18px;margin-top:8px}
+canvas{width:100%;max-height:55vh;object-fit:contain;background:#000;border-radius:12px}
+button,.add,input,select{font:inherit;color:inherit;background:#242930;border:1px solid #3a414b;border-radius:10px;padding:10px 12px}
+button,.add{cursor:pointer;text-align:center}
+.main{background:#ffd23f;color:#17140a;border-color:#ffd23f;font-weight:700}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row>.grow{flex:1;min-width:140px}
+.item{background:#1a1e23;border-radius:12px;padding:12px;display:grid;gap:8px;border-left:4px solid #ffd23f}
+.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+label.r{display:grid;grid-template-columns:60px 1fr 60px;gap:8px;align-items:center}
+input[type=range]{padding:0;accent-color:#ffd23f;min-width:0}
+input[type=number]{width:80px}
+small,#status{color:#a7afb9}
+fieldset{border:0;padding:0;margin:0;display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+</style>
+</head>
+<body>
+<main>
+ <h1>Склейка</h1>
+ <canvas id="cv" width="1280" height="720"></canvas>
+ <div class="row">
+  <button id="play" class="grow">Смотреть</button>
+  <button id="save" class="grow main">Сохранить видео</button>
+  <button id="stop" disabled>Стоп</button>
+ </div>
+ <div id="status" role="status">Добавьте видео, чтобы начать.</div>
+ <fieldset id="edit">
+  <h2>Клипы</h2>
+  <label class="add">Добавить видео<input id="file" type="file" accept="video/*" multiple hidden></label>
+  <div id="clips" style="display:grid;gap:10px"></div>
+  <h2>Подписи</h2>
+  <button id="addText">Добавить текст</button>
+  <div id="texts" style="display:grid;gap:10px"></div>
+ </fieldset>
+ <small>Файлы не покидают устройство. Во время сохранения не сворачивайте вкладку.</small>
+</main>
+<script>
+// --- Telegram Mini App init ---
+const tg = window.Telegram?.WebApp;
+if (tg) {
+  tg.ready();
+  tg.expand();
+  // Красим фон страницы под тему Telegram
+  try {
+    const bg = tg.themeParams?.bg_color || tg.backgroundColor || '#121417';
+    document.documentElement.style.background = bg;
+    document.body.style.background = bg;
+  } catch (e) {}
+  // Кнопка «Назад» в Telegram не нужна, но её можно отключить, если открывается как основной экран
+  // tg.BackButton.hide();
+}
+
+const $=id=>document.getElementById(id), cv=$('cv'), g=cv.getContext('2d');
+let clips=[], texts=[], busy=false, cancel=false, ac, out, url;
+const say=t=>$('status').textContent=t;
+const once=(el,ev)=>new Promise((ok,no)=>{el.addEventListener(ev,ok,{once:true});el.addEventListener('error',no,{once:true})});
+const total=()=>clips.reduce((s,c)=>s+c.end-c.start,0);
+function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+
+function audio(){
+ if(!ac){ac=new (window.AudioContext||window.webkitAudioContext)();out=ac.createMediaStreamDestination()}
+ ac.resume();
+}
+async function seek(v,t){
+ if(Math.abs(v.currentTime-t)<.01&&v.readyState>=2)return;
+ const p=once(v,'seeked');v.currentTime=t;await p;
+}
+function draw(v,time){
+ g.fillStyle='#000';g.fillRect(0,0,cv.width,cv.height);
+ if(v){const k=Math.min(cv.width/v.videoWidth,cv.height/v.videoHeight),w=v.videoWidth*k,h=v.videoHeight*k;
+  g.drawImage(v,(cv.width-w)/2,(cv.height-h)/2,w,h)}
+ const size=Math.round(Math.min(cv.width,cv.height)/14);
+ g.font=`700 ${size}px system-ui,sans-serif`;g.textAlign='center';g.textBaseline='middle';g.lineJoin='round';
+ for(const t of texts){
+  if(!t.text||time<t.from||time>t.to)continue;
+  const y=cv.height*t.pos;
+  g.lineWidth=size/6;g.strokeStyle='#000';g.strokeText(t.text,cv.width/2,y,cv.width*.92);
+  g.fillStyle=t.color;g.fillText(t.text,cv.width/2,y,cv.width*.92);
+ }
+}
+async function preview(){
+ if(busy)return;
+ const c=clips[0];
+ if(c){await seek(c.v,c.start);draw(c.v,0)}else draw(null,0);
+}
+
+async function add(files){
+ audio();
+ for(const f of files){
+  say('Загружаю '+f.name+'…');
+  const v=el('video',{preload:'auto',playsInline:true});
+  try{
+   const p=once(v,'loadeddata');v.src=URL.createObjectURL(f);v.load();await p;
+   if(!isFinite(v.duration)){const d=once(v,'durationchange');v.currentTime=1e9;await d}
+   const node=ac.createMediaElementSource(v);node.connect(out);node.connect(ac.destination);
+   clips.push({v,name:f.name,start:0,end:v.duration});
+  }catch(e){say('Не удалось открыть '+f.name+'. Попробуйте MP4 или WebM.');continue}
+  say('Клипы добавлены.');
+ }
+ if(clips.length){const v=clips[0].v,k=Math.min(1,1280/Math.max(v.videoWidth,v.videoHeight));
+  cv.width=Math.round(v.videoWidth*k/2)*2;cv.height=Math.round(v.videoHeight*k/2)*2}
+ render();preview();
+}
+
+function range(c,key,label){
+ const val=el('span',{textContent:c[key].toFixed(1)+' с'});
+ const input=el('input',{type:'range',min:0,max:c.v.duration,step:.1,value:c[key]});
+ input.oninput=async()=>{
+  let x=+input.value;
+  x=key==='start'?Math.min(x,c.end-.1):Math.max(x,c.start+.1);
+  c[key]=input.value=Math.max(0,Math.min(x,c.v.duration));
+  c[key]=+c[key];val.textContent=c[key].toFixed(1)+' с';
+  say('Длина ролика: '+total().toFixed(1)+' с');
+  if(!c.v.seeking){c.v.currentTime=c[key];await once(c.v,'seeked');if(!busy)draw(c.v,-1)}
+ };
+ return el('label',{className:'r'},label,input,val);
+}
+function button(text,fn,off){return el('button',{textContent:text,onclick:fn,disabled:!!off})}
+function move(i,d){[clips[i],clips[i+d]]=[clips[i+d],clips[i]];render();preview()}
+
+function render(){
+ $('clips').replaceChildren(...clips.map((c,i)=>el('div',{className:'item'},
+  el('div',{className:'name',textContent:`${i+1}. ${c.name}`}),
+  range(c,'start','Начало'),range(c,'end','Конец'),
+  el('div',{className:'row'},button('Выше',()=>move(i,-1),!i),button('Ниже',()=>move(i,1),i===clips.length-1),
+   button('Удалить',()=>{URL.revokeObjectURL(c.v.src);clips.splice(i,1);render();preview()})))));
+ $('texts').replaceChildren(...texts.map((t,i)=>{
+  const field=(props,key)=>{const e=el('input',{...props,value:t[key]});e.oninput=()=>{t[key]=props.type==='number'?+e.value:e.value;preview()};return e};
+  const pos=el('select',{},...[['Сверху',.12],['По центру',.5],['Снизу',.86]].map(([n,v])=>el('option',{textContent:n,value:v})));
+  pos.value=t.pos;pos.onchange=()=>{t.pos=+pos.value;preview()};
+  return el('div',{className:'item'},
+   field({type:'text',placeholder:'Ваш текст'},'text'),
+   el('div',{className:'row'},'с',field({type:'number',min:0,step:.5},'from'),'по',field({type:'number',min:0,step:.5},'to'),'сек.'),
+   el('div',{className:'row'},pos,field({type:'color'},'color'),button('Удалить',()=>{texts.splice(i,1);render();preview()})));
+ }));
+}
+
+function lock(on){busy=on;$('edit').disabled=$('play').disabled=$('save').disabled=on;$('stop').disabled=!on}
+
+async function run(rec){
+ let done=0;
+ for(const c of clips){
+  if(cancel)break;
+  await seek(c.v,c.start);
+  draw(c.v,done);
+  await c.v.play();
+  if(rec&&rec.state==='paused')rec.resume();
+  await new Promise(ok=>{(function tick(){
+   const t=c.v.currentTime;
+   draw(c.v,done+t-c.start);
+   say(`${rec?'Сохраняю':'Просмотр'}: ${(done+t-c.start).toFixed(1)} из ${total().toFixed(1)} с`);
+   if(cancel||c.v.ended||t>=c.end)ok();else requestAnimationFrame(tick);
+  })()});
+  c.v.pause();
+  if(rec&&rec.state==='recording')rec.pause();
+  done+=c.end-c.start;
+ }
+}
+
+async function start(saving){
+ if(!clips.length)return say('Сначала добавьте видео.');
+ audio();lock(true);cancel=false;
+ let rec,chunks=[];
+ try{
+  if(saving){
+   if(!window.MediaRecorder||!cv.captureStream)throw new Error('этот браузер не умеет записывать видео');
+   const type=['video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+   const stream=new MediaStream([...cv.captureStream(30).getVideoTracks(),...out.stream.getAudioTracks()]);
+   rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:6e6});
+   rec.ondataavailable=e=>chunks.push(e.data);
+   await seek(clips[0].v,clips[0].start);draw(clips[0].v,0);
+   rec.start();rec.pause();
+  }
+  await run(rec);
+  if(rec){
+   const stopped=once(rec,'stop');rec.stop();await stopped;
+   if(!cancel){
+    const ext=rec.mimeType.includes('mp4')?'mp4':'webm';
+    if(url)URL.revokeObjectURL(url);
+    url=URL.createObjectURL(new Blob(chunks,{type:rec.mimeType}));
+    const a=el('a',{href:url,download:'skleyka.'+ext,textContent:'Скачать skleyka.'+ext,style:'color:#ffd23f'});
+    $('status').replaceChildren('Готово. ',a);
+   }else say('Сохранение отменено.');
+  }else say('Просмотр окончен.');
+ }catch(e){
+  if(rec&&rec.state!=='inactive')rec.stop();
+  clips.forEach(c=>c.v.pause());
+  say('Не получилось: '+e.message);
+ }
+ lock(false);
+}
+
+$('file').onchange=async e=>{lock(true);$('stop').disabled=true;await add([...e.target.files]);e.target.value='';lock(false);preview()};
+$('addText').onclick=()=>{texts.push({text:'Мой текст',from:0,to:3,pos:.86,color:'#ffffff'});render();preview()};
+$('play').onclick=()=>start(false);
+$('save').onclick=()=>start(true);
+$('stop').onclick=()=>cancel=true;
+draw(null,0);
+</script>
+</body>
+</html>
